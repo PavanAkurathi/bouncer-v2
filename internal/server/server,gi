@@ -1,0 +1,169 @@
+// Package server provides the HTTP router, middleware stack, authentication,
+// and route handlers for the Bouncer v2 web engine.
+package server
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"go.uber.org/fx"
+	"go.uber.org/zap"
+
+	"bouncer/internal/config"
+	"bouncer/internal/fetcher"
+	"bouncer/internal/parser"
+	"bouncer/internal/safety"
+)
+
+// BounceRequest represents an incoming payload instructing Bouncer to perform a fetch.
+type BounceRequest struct {
+	// URL is the target HTTP/HTTPS address to be safely retrieved.
+	URL string `json:"url"`
+
+	// Headers holds optional HTTP headers sent along with the upstream request.
+	Headers map[string]string `json:"headers,omitempty"`
+}
+
+// BounceResponse represents the standardized JSON payload returned to clients after an upstream fetch.
+type BounceResponse struct {
+	// Status is the HTTP response status code received from the target server.
+	Status int `json:"status"`
+
+	// ContentType is the raw Content-Type header value returned by the upstream host.
+	ContentType string `json:"content_type"`
+
+	// Body contains the safe string content of the retrieved page (truncated to max limits).
+	Body string `json:"body"`
+
+	// Headers contains the key-value map of response headers returned by the upstream host.
+	Headers map[string]string `json:"headers"`
+
+	// FinalURL represents the ultimate destination URL after following allowed redirects.
+	FinalURL string `json:"final_url"`
+
+	// LatencyMS is the total processing time in milliseconds taken to perform the fetch and parse.
+	LatencyMS int64 `json:"latency_ms"`
+
+	// Product contains extracted Schema.org/JSON-LD e-commerce metadata, if available.
+	Product *parser.ProductData `json:"product,omitempty"`
+}
+
+// NewServer initializes the Chi HTTP router, configures global middleware,
+// registers application routes, and manages the HTTP server lifecycle via Uber Fx.
+func NewServer(lc fx.Lifecycle, cfg *config.Config, log *zap.Logger, f *fetcher.Fetcher) *chi.Mux {
+	r := chi.NewRouter()
+
+	// Global Middleware
+	r.Use(middleware.RequestID)
+	r.Use(middleware.RealIP)
+	r.Use(middleware.Recoverer)
+	r.Use(middleware.Timeout(30 * time.Second))
+
+	// Unauthenticated Health Checking Route
+	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	})
+
+	// Protected Application Routes
+	r.Group(func(r chi.Router) {
+		r.Use(authMiddleware(cfg.BouncerToken))
+		r.Post("/bounce", handleBounce(f, log))
+	})
+
+	srv := &http.Server{
+		Addr:         ":" + cfg.Port,
+		Handler:      r,
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 30 * time.Second,
+	}
+
+	// Attach server startup and graceful shutdown hooks to the Uber Fx lifecycle graph.
+	lc.Append(fx.Hook{
+		OnStart: func(ctx context.Context) error {
+			log.Info("🔥 Enterprise Bouncer Engine online", zap.String("port", cfg.Port))
+			go func() {
+				if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+					log.Fatal("HTTP server crashed", zap.Error(err))
+				}
+			}()
+			return nil
+		},
+		OnStop: func(ctx context.Context) error {
+			log.Info("Shutting down Bouncer Engine gracefully...")
+			return srv.Shutdown(ctx)
+		},
+	})
+
+	return r
+}
+
+// handleBounce returns an http.HandlerFunc that processes SSRF-validated URL fetches,
+// performs page requests via the Fetcher, and extracts structured e-commerce metadata.
+func handleBounce(f *fetcher.Fetcher, log *zap.Logger) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		var req BounceRequest
+
+		// Protect server memory by capping the incoming request payload size (8 KiB)
+		r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid request body", http.StatusBadRequest)
+			return
+		}
+
+		// Verify target URL against internal security rules and IP CIDR blocks (SSRF defense)
+		if _, err := safety.ValidateURL(req.URL); err != nil {
+			log.Warn("SSRF URL blocked", zap.String("url", req.URL))
+			http.Error(w, "target url blocked by security engine", http.StatusForbidden)
+			return
+		}
+
+		// Perform memory-guarded upstream HTTP fetch
+		res, err := f.FetchRaw(r.Context(), req.URL, req.Headers)
+		if err != nil {
+			http.Error(w, "upstream fetch failed", http.StatusBadGateway)
+			return
+		}
+
+		headers := make(map[string]string, len(res.Headers))
+		for k := range res.Headers {
+			headers[k] = res.Headers.Get(k)
+		}
+
+		// Parse product metadata (JSON-LD / Schema.org / OpenGraph) from response body
+		productData, _ := parser.ExtractProduct(string(res.Body))
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(BounceResponse{
+			Status:      res.StatusCode,
+			ContentType: res.ContentType,
+			Body:        string(res.Body),
+			Headers:     headers,
+			FinalURL:    res.FinalURL,
+			LatencyMS:   time.Since(start).Milliseconds(),
+			Product:     productData,
+		})
+	}
+}
+
+// authMiddleware enforces constant-time bearer token validation using X-Bouncer-Token headers
+// to protect against timing attacks.
+func authMiddleware(token string) func(http.Handler) http.Handler {
+	want := []byte(token)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got := []byte(r.Header.Get("X-Bouncer-Token"))
+			if subtle.ConstantTimeCompare(got, want) != 1 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
